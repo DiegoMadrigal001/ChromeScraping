@@ -1,0 +1,4 @@
+([('Leyserth Search',
+   '/Users/leysergonzalez/Documents/ProyectosDesarrollo/ChromeScraping/dist/Leyserth '
+   'Search',
+   'EXECUTABLE')],)

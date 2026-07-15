@@ -1,285 +1,26 @@
 import logging
 import os
+import sys
 import platform
 import re
 import uuid
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List, Optional
 
 import pandas as pd
-from flask import (
-    Flask,
-    flash,
-    redirect,
-    render_template_string,
-    request,
-    send_file,
-    url_for,
-)
+import customtkinter as ctk
+from tkinter import filedialog, messagebox
 from playwright.sync_api import Page, sync_playwright
-from werkzeug.utils import secure_filename
 
-
+# --- CONFIGURACIÓN DE DIRECTORIOS ---
 BASE_DIR = Path(__file__).resolve().parent
 EXPORT_DIR = BASE_DIR / "exports"
 EXPORT_DIR.mkdir(parents=True, exist_ok=True)
 
-app = Flask(__name__)
-app.secret_key = os.environ.get(
-    "FLASK_SECRET_KEY",
-    "cambia-esta-clave-en-produccion",
-)
 
-
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="es">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Google Maps Scraper</title>
-
-    <style>
-        * {
-            box-sizing: border-box;
-        }
-
-        body {
-            margin: 0;
-            padding: 30px 15px;
-            background: #f4f6f8;
-            color: #1f2937;
-            font-family: Arial, Helvetica, sans-serif;
-        }
-
-        .container {
-            max-width: 760px;
-            margin: 0 auto;
-        }
-
-        .card {
-            background: white;
-            padding: 30px;
-            border-radius: 14px;
-            box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
-        }
-
-        h1 {
-            margin-top: 0;
-            margin-bottom: 10px;
-        }
-
-        .description {
-            margin-top: 0;
-            margin-bottom: 25px;
-            color: #6b7280;
-            line-height: 1.5;
-        }
-
-        .form-group {
-            margin-bottom: 20px;
-        }
-
-        label {
-            display: block;
-            margin-bottom: 8px;
-            font-weight: bold;
-        }
-
-        input[type="text"],
-        input[type="number"] {
-            width: 100%;
-            padding: 12px;
-            border: 1px solid #d1d5db;
-            border-radius: 8px;
-            font-size: 16px;
-        }
-
-        input:focus {
-            outline: none;
-            border-color: #2563eb;
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
-        }
-
-        .checkbox-group {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .checkbox-group label {
-            margin: 0;
-            font-weight: normal;
-        }
-
-        button,
-        .download-button {
-            display: inline-block;
-            width: 100%;
-            padding: 13px 18px;
-            border: none;
-            border-radius: 8px;
-            background: #2563eb;
-            color: white;
-            font-size: 16px;
-            font-weight: bold;
-            text-align: center;
-            text-decoration: none;
-            cursor: pointer;
-        }
-
-        button:hover,
-        .download-button:hover {
-            background: #1d4ed8;
-        }
-
-        .message {
-            margin-bottom: 20px;
-            padding: 14px;
-            border-radius: 8px;
-            line-height: 1.5;
-        }
-
-        .message.error {
-            background: #fee2e2;
-            color: #991b1b;
-        }
-
-        .message.success {
-            background: #dcfce7;
-            color: #166534;
-        }
-
-        .result {
-            margin-top: 25px;
-            padding-top: 25px;
-            border-top: 1px solid #e5e7eb;
-        }
-
-        .result p {
-            line-height: 1.5;
-        }
-
-        .loading {
-            display: none;
-            margin-top: 15px;
-            color: #4b5563;
-            text-align: center;
-        }
-
-        .small {
-            color: #6b7280;
-            font-size: 14px;
-        }
-    </style>
-</head>
-
-<body>
-    <div class="container">
-        <div class="card">
-            <h1>Google Maps Scraper</h1>
-
-            <p class="description">
-                Configura la búsqueda, selecciona la cantidad de resultados
-                y descarga el archivo CSV generado en formato UTF-8.
-            </p>
-
-            {% with messages = get_flashed_messages(with_categories=true) %}
-                {% for category, message in messages %}
-                    <div class="message {{ category }}">
-                        {{ message }}
-                    </div>
-                {% endfor %}
-            {% endwith %}
-
-            <form method="POST" id="scrape-form">
-                <div class="form-group">
-                    <label for="search">Búsqueda</label>
-
-                    <input
-                        type="text"
-                        id="search"
-                        name="search"
-                        value="{{ search_query }}"
-                        placeholder="Ejemplo: restaurantes italianos en Managua"
-                        required
-                    >
-                </div>
-
-                <div class="form-group">
-                    <label for="total">Cantidad de resultados</label>
-
-                    <input
-                        type="number"
-                        id="total"
-                        name="total"
-                        value="{{ total }}"
-                        min="1"
-                        max="500"
-                        required
-                    >
-
-                    <p class="small">
-                        Puedes solicitar entre 1 y 500 resultados.
-                    </p>
-                </div>
-
-                <div class="form-group checkbox-group">
-                    <input
-                        type="checkbox"
-                        id="headless"
-                        name="headless"
-                        {% if headless %}checked{% endif %}
-                    >
-
-                    <label for="headless">
-                        Ejecutar navegador en segundo plano
-                    </label>
-                </div>
-
-                <button type="submit" id="submit-button">
-                    Iniciar scraping
-                </button>
-
-                <div class="loading" id="loading">
-                    Procesando resultados. No cierres esta página.
-                </div>
-            </form>
-
-            {% if success %}
-                <div class="result">
-                    <div class="message success">
-                        Se encontraron y guardaron {{ count }} lugares.
-                    </div>
-
-                    <a
-                        class="download-button"
-                        href="{{ url_for('download_file', filename=filename) }}"
-                    >
-                        Descargar CSV
-                    </a>
-                </div>
-            {% endif %}
-        </div>
-    </div>
-
-    <script>
-        const form = document.getElementById("scrape-form");
-        const button = document.getElementById("submit-button");
-        const loading = document.getElementById("loading");
-
-        form.addEventListener("submit", function () {
-            button.disabled = true;
-            button.textContent = "Procesando...";
-            loading.style.display = "block";
-        });
-    </script>
-</body>
-</html>
-"""
-
-
+# --- MODELO DE DATOS Y SCRAPER ---
 @dataclass
 class Place:
     name: str = ""
@@ -306,73 +47,39 @@ def setup_logging() -> None:
 def extract_text(page: Page, xpath: str) -> str:
     try:
         locator = page.locator(xpath)
-
         if locator.count() > 0:
             return locator.first.inner_text().strip()
     except Exception as exc:
-        logging.warning(
-            "No se pudo extraer el texto para %s: %s",
-            xpath,
-            exc,
-        )
-
+        logging.warning("No se pudo extraer el texto para %s: %s", xpath, exc)
     return ""
 
 
-def extract_attribute(
-    page: Page,
-    selector: str,
-    attribute: str,
-) -> str:
+def extract_attribute(page: Page, selector: str, attribute: str) -> str:
     try:
         locator = page.locator(selector)
-
         if locator.count() > 0:
             return locator.first.get_attribute(attribute) or ""
     except Exception as exc:
-        logging.warning(
-            "No se pudo extraer el atributo %s de %s: %s",
-            attribute,
-            selector,
-            exc,
-        )
-
+        logging.warning("No se pudo extraer el atributo %s de %s: %s", attribute, selector, exc)
     return ""
 
 
 def parse_reviews_count(raw_value: str) -> Optional[int]:
     if not raw_value:
         return None
-
     normalized = raw_value.replace("\xa0", " ")
-
-    match = re.search(
-        r"([\d.,\s]+)\s+(?:reviews?|reseñas?|opiniones?)",
-        normalized,
-        re.IGNORECASE,
-    )
-
+    match = re.search(r"([\d.,\s]+)\s+(?:reviews?|reseñas?|opiniones?)", normalized, re.IGNORECASE)
     value = match.group(1) if match else normalized
     digits = re.sub(r"[^0-9]", "", value)
-
-    if not digits:
-        return None
-
-    try:
-        return int(digits)
-    except ValueError:
-        return None
+    return int(digits) if digits else None
 
 
 def parse_reviews_average(raw_value: str) -> Optional[float]:
     if not raw_value:
         return None
-
     match = re.search(r"\d+(?:[.,]\d+)?", raw_value)
-
     if not match:
         return None
-
     try:
         return float(match.group(0).replace(",", "."))
     except ValueError:
@@ -380,61 +87,17 @@ def parse_reviews_average(raw_value: str) -> Optional[float]:
 
 
 def extract_place(page: Page) -> Place:
-    name_xpath = (
-        '//div[contains(@class,"TIHn2")]'
-        '//h1[contains(@class,"DUwDvf")]'
-    )
-
-    address_xpath = (
-        '//button[@data-item-id="address"]'
-        '//div[contains(@class,"fontBodyMedium")]'
-    )
-
-    website_xpath = (
-        '//a[@data-item-id="authority"]'
-        '//div[contains(@class,"fontBodyMedium")]'
-    )
-
-    phone_number_xpath = (
-        '//button[contains(@data-item-id,"phone:tel:")]'
-        '//div[contains(@class,"fontBodyMedium")]'
-    )
-
-    reviews_count_xpath = (
-        '//div[contains(@class,"TIHn2")]'
-        '//span[@aria-label and '
-        '(contains(@aria-label,"review") '
-        'or contains(@aria-label,"reseña") '
-        'or contains(@aria-label,"opinión"))]'
-    )
-
-    reviews_average_xpath = (
-        '//div[contains(@class,"TIHn2")]'
-        '//span[@aria-hidden="true"]'
-    )
-
-    opens_at_xpath = (
-        '//button[contains(@data-item-id,"oh")]'
-        '//div[contains(@class,"fontBodyMedium")]'
-    )
-
-    opens_at_xpath_2 = (
-        '//div[contains(@class,"MkV9")]'
-        '//span[contains(@class,"ZDu9vd")]'
-        '//span[2]'
-    )
-
-    place_type_xpath = (
-        '//div[contains(@class,"LBgpqf")]'
-        '//button[contains(@class,"DkEaL")]'
-    )
-
-    intro_xpath = (
-        '//div[contains(@class,"WeS02d") '
-        'and contains(@class,"fontBodyMedium")]'
-        '//div[contains(@class,"PYvSYb")]'
-    )
-
+    name_xpath = '//div[contains(@class,"TIHn2")]//h1[contains(@class,"DUwDvf")]'
+    address_xpath = '//button[@data-item-id="address"]//div[contains(@class,"fontBodyMedium")]'
+    website_xpath = '//a[@data-item-id="authority"]//div[contains(@class,"fontBodyMedium")]'
+    phone_number_xpath = '//button[contains(@data-item-id,"phone:tel:")]//div[contains(@class,"fontBodyMedium")]'
+    reviews_count_xpath = '//div[contains(@class,"TIHn2")]//span[@aria-label and (contains(@aria-label,"review") or contains(@aria-label,"reseña") or contains(@aria-label,"opinión"))]'
+    reviews_average_xpath = '//div[contains(@class,"TIHn2")]//span[@aria-hidden="true"]'
+    opens_at_xpath = '//button[contains(@data-item-id,"oh")]//div[contains(@class,"fontBodyMedium")]'
+    opens_at_xpath_2 = '//div[contains(@class,"MkV9")]//span[contains(@class,"ZDu9vd")]//span[2]'
+    place_type_xpath = '//div[contains(@class,"LBgpqf")]//button[contains(@class,"DkEaL")]'
+    intro_xpath = '//div[contains(@class,"WeS02d") and contains(@class,"fontBodyMedium")]//div[contains(@class,"PYvSYb")]'
+    
     info_xpaths = [
         '(//div[contains(@class,"LTs0Rc")])[1]',
         '(//div[contains(@class,"LTs0Rc")])[2]',
@@ -442,7 +105,6 @@ def extract_place(page: Page) -> Place:
     ]
 
     place = Place()
-
     place.name = extract_text(page, name_xpath)
     place.address = extract_text(page, address_xpath)
     place.website = extract_text(page, website_xpath)
@@ -451,87 +113,25 @@ def extract_place(page: Page) -> Place:
     place.introduction = extract_text(page, intro_xpath) or "None Found"
 
     if not place.website:
-        place.website = extract_attribute(
-            page,
-            'a[data-item-id="authority"]',
-            "href",
-        )
+        place.website = extract_attribute(page, 'a[data-item-id="authority"]', "href")
 
-    reviews_count_raw = extract_text(
-        page,
-        reviews_count_xpath,
-    )
-
-    place.reviews_count = parse_reviews_count(
-        reviews_count_raw,
-    )
-
-    reviews_average_raw = extract_text(
-        page,
-        reviews_average_xpath,
-    )
-
-    place.reviews_average = parse_reviews_average(
-        reviews_average_raw,
-    )
+    place.reviews_count = parse_reviews_count(extract_text(page, reviews_count_xpath))
+    place.reviews_average = parse_reviews_average(extract_text(page, reviews_average_xpath))
 
     for info_xpath in info_xpaths:
-        info_raw = extract_text(
-            page,
-            info_xpath,
-        ).lower()
-
-        if any(
-            word in info_raw
-            for word in [
-                "shop",
-                "shopping",
-                "compras",
-                "compra en tienda",
-            ]
-        ):
+        info_raw = extract_text(page, info_xpath).lower()
+        if any(w in info_raw for w in ["shop", "shopping", "compras", "compra en tienda"]):
             place.store_shopping = "Yes"
-
-        if any(
-            word in info_raw
-            for word in [
-                "pickup",
-                "recogida",
-                "retiro",
-            ]
-        ):
+        if any(w in info_raw for w in ["pickup", "recogida", "retiro"]):
             place.in_store_pickup = "Yes"
-
-        if any(
-            word in info_raw
-            for word in [
-                "delivery",
-                "entrega",
-                "domicilio",
-            ]
-        ):
+        if any(w in info_raw for w in ["delivery", "entrega", "domicilio"]):
             place.store_delivery = "Yes"
 
-    opens_at_raw = (
-        extract_text(page, opens_at_xpath)
-        or extract_text(page, opens_at_xpath_2)
-    )
-
+    opens_at_raw = extract_text(page, opens_at_xpath) or extract_text(page, opens_at_xpath_2)
     if opens_at_raw:
-        parts = re.split(
-            r"[⋅·]",
-            opens_at_raw,
-            maxsplit=1,
-        )
-
+        parts = re.split(r"[⋅·]", opens_at_raw, maxsplit=1)
         opens_at = parts[1] if len(parts) > 1 else parts[0]
-
-        place.opens_at = (
-            opens_at
-            .replace("\u202f", " ")
-            .replace("\xa0", " ")
-            .strip()
-        )
+        place.opens_at = opens_at.replace("\u202f", " ").replace("\xa0", " ").strip()
 
     return place
 
@@ -539,6 +139,7 @@ def extract_place(page: Page) -> Place:
 def launch_browser(playwright, headless: bool):
     launch_arguments = {
         "headless": headless,
+        "channel": "chrome",  # <--- ESTA ES LA MAGIA: Usa el Google Chrome oficial instalado en la Mac
         "args": [
             "--disable-blink-features=AutomationControlled",
             "--disable-dev-shm-usage",
@@ -546,42 +147,27 @@ def launch_browser(playwright, headless: bool):
         ],
     }
 
-    if platform.system() == "Windows":
-        possible_paths = [
-            Path(
-                r"C:\Program Files\Google\Chrome"
-                r"\Application\chrome.exe"
-            ),
-            Path(
-                r"C:\Program Files (x86)\Google\Chrome"
-                r"\Application\chrome.exe"
-            ),
-        ]
+    # PORTABILIDAD: Forzar la lectura de Chromium inyectado en el paquete .app de macOS
+    if getattr(sys, 'frozen', False):
+        base_path = Path(sys._MEIPASS)
+        
+        # En macOS compilado con --windowed, los archivos añadidos van a la raíz de recursos descompressos
+        browsers_dir = base_path / "playwright" / "driver" / "package" / ".local-browsers"
+        
+        if browsers_dir.exists():
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
+            logging.info(f"Navegador embebido mapeado con éxito en: {browsers_dir}")
+        else:
+            logging.warning("No se encontró la carpeta interna de navegadores.")
 
-        for chrome_path in possible_paths:
-            if chrome_path.exists():
-                return playwright.chromium.launch(
-                    executable_path=str(chrome_path),
-                    **launch_arguments,
-                )
-
-    return playwright.chromium.launch(
-        **launch_arguments,
-    )
+    return playwright.chromium.launch(**launch_arguments)
 
 
 def accept_google_consent(page: Page) -> None:
-    possible_buttons = [
-        'button:has-text("Aceptar todo")',
-        'button:has-text("Accept all")',
-        'button:has-text("Acepto")',
-        'button:has-text("I agree")',
-    ]
-
+    possible_buttons = ['button:has-text("Aceptar todo")', 'button:has-text("Accept all")', 'button:has-text("Acepto")', 'button:has-text("I agree")']
     for selector in possible_buttons:
         try:
             button = page.locator(selector)
-
             if button.count() > 0 and button.first.is_visible():
                 button.first.click()
                 page.wait_for_timeout(1_000)
@@ -590,30 +176,20 @@ def accept_google_consent(page: Page) -> None:
             continue
 
 
-def collect_place_urls(
-    page: Page,
-    total: int,
-) -> List[str]:
+def collect_place_urls(page: Page, total: int, status_callback=None) -> List[str]:
     result_selector = 'a[href*="/maps/place/"]'
-
-    page.wait_for_selector(
-        result_selector,
-        timeout=30_000,
-    )
-
+    page.wait_for_selector(result_selector, timeout=30_000)
     previous_count = -1
     unchanged_rounds = 0
 
     while True:
         result_links = page.locator(result_selector)
         found = result_links.count()
+        
+        if status_callback:
+            status_callback(f"Buscando enlaces... Encontrados: {found}")
 
-        logging.info(
-            "Resultados encontrados actualmente: %s",
-            found,
-        )
-
-        if found >= total:
+        if found >= total or unchanged_rounds >= 5:
             break
 
         if found == previous_count:
@@ -621,412 +197,200 @@ def collect_place_urls(
         else:
             unchanged_rounds = 0
 
-        if unchanged_rounds >= 5:
-            logging.info(
-                "No se encontraron más resultados.",
-            )
-            break
-
         previous_count = found
-
         feed = page.locator('div[role="feed"]')
-
         if feed.count() > 0:
-            feed.first.evaluate(
-                """
-                element => {
-                    element.scrollTo(
-                        0,
-                        element.scrollHeight
-                    );
-                }
-                """
-            )
+            feed.first.evaluate("element => { element.scrollTo(0, element.scrollHeight); }")
         else:
-            page.mouse.wheel(
-                0,
-                10_000,
-            )
-
+            page.mouse.wheel(0, 10_000)
         page.wait_for_timeout(1_500)
 
-    urls = page.locator(result_selector).evaluate_all(
-        """
-        elements => [
-            ...new Set(
-                elements
-                    .map(element => element.href)
-                    .filter(Boolean)
-            )
-        ]
-        """
-    )
-
+    urls = page.locator(result_selector).evaluate_all("elements => [...new Set(elements.map(e => e.href).filter(Boolean))]")
     return urls[:total]
 
 
-def scrape_places(
-    search_for: str,
-    total: int,
-    headless: bool = True,
-) -> List[Place]:
-    setup_logging()
-
+def scrape_places(search_for: str, total: int, headless: bool = True, status_callback=None) -> List[Place]:
     places: List[Place] = []
-
     with sync_playwright() as playwright:
-        browser = launch_browser(
-            playwright,
-            headless=headless,
-        )
-
+        browser = launch_browser(playwright, headless=headless)
         context = browser.new_context(
             locale="es-ES",
-            viewport={
-                "width": 1440,
-                "height": 900,
-            },
-            user_agent=(
-                "Mozilla/5.0 "
-                "(Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 "
-                "(KHTML, like Gecko) "
-                "Chrome/126.0.0.0 "
-                "Safari/537.36"
-            ),
+            viewport={"width": 1440, "height": 900},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         )
-
         page = context.new_page()
         page.set_default_timeout(20_000)
 
         try:
-            page.goto(
-                "https://www.google.com/maps",
-                timeout=60_000,
-                wait_until="domcontentloaded",
-            )
-
+            if status_callback: status_callback("Abriendo Google Maps...")
+            page.goto("https://www.google.com/maps", timeout=60_000, wait_until="domcontentloaded")
             accept_google_consent(page)
 
-            search_box = page.locator(
-                'input[name="q"]',
-            )
+            search_box = page.locator('input[name="q"]')
+            search_box.wait_for(timeout=20_000)
+            search_box.fill(search_for)
+            search_box.press("Enter")
 
-            search_box.wait_for(
-                timeout=20_000,
-            )
+            place_urls = collect_place_urls(page, total, status_callback)
 
-            search_box.fill(
-                search_for,
-            )
-
-            search_box.press(
-                "Enter",
-            )
-
-            place_urls = collect_place_urls(
-                page,
-                total,
-            )
-
-            logging.info(
-                "Total de URLs únicas encontradas: %s",
-                len(place_urls),
-            )
-
-            for index, place_url in enumerate(
-                place_urls,
-                start=1,
-            ):
+            for index, place_url in enumerate(place_urls, start=1):
                 try:
-                    logging.info(
-                        "Procesando lugar %s de %s",
-                        index,
-                        len(place_urls),
-                    )
-
-                    page.goto(
-                        place_url,
-                        timeout=45_000,
-                        wait_until="domcontentloaded",
-                    )
-
-                    page.wait_for_selector(
-                        '//h1[contains(@class,"DUwDvf")]',
-                        timeout=15_000,
-                    )
-
-                    page.wait_for_timeout(
-                        1_200,
-                    )
-
-                    place = extract_place(
-                        page,
-                    )
-
+                    if status_callback: 
+                        status_callback(f"Procesando lugar {index} de {len(place_urls)}...")
+                    page.goto(place_url, timeout=45_000, wait_until="domcontentloaded")
+                    page.wait_for_selector('//h1[contains(@class,"DUwDvf")]', timeout=15_000)
+                    page.wait_for_timeout(1_200)
+                    
+                    place = extract_place(page)
                     if place.name:
-                        places.append(
-                            place,
-                        )
-                    else:
-                        logging.warning(
-                            "No se encontró el nombre "
-                            "del resultado %s.",
-                            index,
-                        )
-
+                        places.append(place)
                 except Exception as exc:
-                    logging.warning(
-                        "No se pudo extraer "
-                        "el resultado %s: %s",
-                        index,
-                        exc,
-                    )
-
+                    logging.warning("No se pudo extraer el resultado %s: %s", index, exc)
         finally:
             context.close()
             browser.close()
-
     return places
 
 
-def save_places_to_csv(
-    places: List[Place],
-    output_path: Path,
-) -> None:
-    if not places:
-        raise ValueError(
-            "No se encontraron resultados para guardar.",
-        )
+# --- INTERFAZ GRÁFICA DE ESCRITORIO (CustomTkinter) ---
+class ScraperApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
 
-    dataframe = pd.DataFrame(
-        [
-            asdict(place)
-            for place in places
-        ]
-    )
+        self.title("Leyserth Search")
+        self.geometry("550x450")
+        self.resizable(False, False)
+        ctk.set_appearance_mode("System")
+        ctk.set_default_color_theme("blue")
 
-    dataframe.to_csv(
-        output_path,
-        index=False,
-        encoding="utf-8-sig",
-    )
+        # Vincular icono visual en desarrollo si existe
+        icon_path = Path(__file__).resolve().parent / "src" / "icon.png"
+        if icon_path.exists():
+            try:
+                from PIL import ImageTk, Image
+                photo = ImageTk.PhotoImage(Image.open(icon_path))
+                self.wm_iconphoto(True, photo)
+            except Exception as e:
+                logging.warning(f"No se pudo cargar el icono de ventana: {e}")
 
-    logging.info(
-        "Se guardaron %s lugares en %s",
-        len(dataframe),
-        output_path,
-    )
+        self.last_filename = ""
+        self.last_places = []
 
+        # Componentes de la interfaz
+        self.title_label = ctk.CTkLabel(self, text="Leyserth Search", font=ctk.CTkFont(size=24, weight="bold"))
+        self.title_label.pack(pady=(20, 5))
 
-def build_output_filename(
-    search_query: str,
-) -> str:
-    safe_query = (
-        secure_filename(search_query)[:60]
-        or "google_maps"
-    )
+        self.subtitle_label = ctk.CTkLabel(self, text="Configura la búsqueda y exporta a Excel", font=ctk.CTkFont(size=13), text_color="gray")
+        self.subtitle_label.pack(pady=(0, 20))
 
-    unique_id = uuid.uuid4().hex[:8]
+        self.form_frame = ctk.CTkFrame(self)
+        self.form_frame.pack(fill="x", padx=40, pady=10)
 
-    return f"{safe_query}_{unique_id}.csv"
+        # Campo Búsqueda (Inicia vacío por defecto)
+        self.search_label = ctk.CTkLabel(self.form_frame, text="Término de búsqueda:", font=ctk.CTkFont(weight="bold"))
+        self.search_label.grid(row=0, column=0, padx=15, pady=(15, 5), sticky="w")
+        self.search_entry = ctk.CTkEntry(self.form_frame, width=300, placeholder_text="")
+        self.search_entry.grid(row=0, column=1, padx=15, pady=(15, 5))
 
+        # Campo Cantidad
+        self.total_label = ctk.CTkLabel(self.form_frame, text="Cantidad resultados (1-500):", font=ctk.CTkFont(weight="bold"))
+        self.total_label.grid(row=1, column=0, padx=15, pady=5, sticky="w")
+        self.total_entry = ctk.CTkEntry(self.form_frame, width=300)
+        self.total_entry.insert(0, "10")
+        self.total_entry.grid(row=1, column=1, padx=15, pady=5)
 
-@app.route(
-    "/",
-    methods=["GET", "POST"],
-)
-def index():
-    default_search = (
-        "turkish stores in toronto Canada"
-    )
+        # Campo Headless
+        self.headless_switch = ctk.CTkSwitch(self.form_frame, text="Ejecutar navegador en segundo plano (Headless)")
+        self.headless_switch.select()
+        self.headless_switch.grid(row=2, column=0, columnspan=2, padx=15, pady=15, sticky="w")
 
-    if request.method == "POST":
-        search_query = request.form.get(
-            "search",
-            "",
-        ).strip()
+        # Botón Iniciar
+        self.submit_button = ctk.CTkButton(self, text="Iniciar Scraping", font=ctk.CTkFont(size=15, weight="bold"), height=40, command=self.start_scraping_thread)
+        self.submit_button.pack(fill="x", padx=40, pady=(15, 5))
 
-        total_raw = request.form.get(
-            "total",
-            "1",
-        ).strip()
+        # Barra de estado
+        self.status_label = ctk.CTkLabel(self, text="", text_color="#2563eb", font=ctk.CTkFont(size=13))
+        self.status_label.pack(pady=5)
 
-        headless = (
-            request.form.get("headless")
-            == "on"
-        )
+        # Botón Descargar (Oculto al inicio)
+        self.download_button = ctk.CTkButton(self, text="Guardar Excel (.xlsx)", fg_color="#166534", hover_color="#14532d", height=40, command=self.save_file_dialog)
+        
+    def update_status(self, text: str):
+        self.status_label.configure(text=text)
+
+    def start_scraping_thread(self):
+        search_query = self.search_entry.get().strip()
+        total_raw = self.total_entry.get().strip()
+        headless = self.headless_switch.get() == 1
 
         if not search_query:
-            flash(
-                "Debes ingresar una búsqueda.",
-                "error",
-            )
-
-            return redirect(
-                url_for("index"),
-            )
+            messagebox.showerror("Error", "Debes ingresar un término de búsqueda.")
+            return
 
         try:
             total = int(total_raw)
-
             if total < 1 or total > 500:
                 raise ValueError
-
         except ValueError:
-            flash(
-                "La cantidad debe ser "
-                "un número entre 1 y 500.",
-                "error",
-            )
+            messagebox.showerror("Error", "La cantidad debe ser un número entero entre 1 y 500.")
+            return
 
-            return render_template_string(
-                HTML_TEMPLATE,
-                search_query=search_query,
-                total=total_raw,
-                headless=headless,
-                success=False,
-            )
+        self.submit_button.configure(state="disabled", text="Procesando...")
+        self.download_button.pack_forget()
 
+        threading.Thread(target=self.run_scraper, args=(search_query, total, headless), daemon=True).start()
+
+    def run_scraper(self, search_query: str, total: int, headless: bool):
         try:
-            places = scrape_places(
-                search_query,
-                total,
-                headless=headless,
-            )
+            places = scrape_places(search_query, total, headless, status_callback=self.update_status)
+            
+            if not places:
+                self.after(0, lambda: messagebox.showwarning("Sin resultados", "No se encontraron lugares."))
+                self.after(0, self.reset_ui)
+                return
 
-            filename = build_output_filename(
-                search_query,
-            )
+            self.last_places = places
+            self.last_filename = f"LeyserthSearch_{secure_filename(search_query)[:30]}_{uuid.uuid4().hex[:5]}.xlsx"
 
-            output_path = (
-                EXPORT_DIR
-                / filename
-            )
+            self.after(0, lambda: self.update_status(f"¡Éxito! Se obtuvieron {len(places)} lugares."))
+            self.after(0, self.show_download_button)
 
-            save_places_to_csv(
-                places,
-                output_path,
-            )
+        except Exception as e:
+            logging.exception("Error en el proceso:")
+            self.after(0, lambda: messagebox.showerror("Error", f"Sucedió un error inesperado:\n{e}"))
+            self.after(0, self.reset_ui)
 
-            return render_template_string(
-                HTML_TEMPLATE,
-                success=True,
-                filename=filename,
-                count=len(places),
-                search_query=search_query,
-                total=total,
-                headless=headless,
-            )
+    def show_download_button(self):
+        self.submit_button.configure(state="normal", text="Iniciar Scraping")
+        self.download_button.pack(fill="x", padx=40, pady=5)
 
-        except Exception as exc:
-            logging.exception(
-                "Error durante el scraping.",
-            )
+    def reset_ui(self):
+        self.submit_button.configure(state="normal", text="Iniciar Scraping")
+        self.status_label.configure(text="")
 
-            flash(
-                f"No fue posible completar "
-                f"el scraping: {exc}",
-                "error",
-            )
-
-            return render_template_string(
-                HTML_TEMPLATE,
-                success=False,
-                search_query=search_query,
-                total=total,
-                headless=headless,
-            )
-
-    return render_template_string(
-        HTML_TEMPLATE,
-        success=False,
-        search_query=default_search,
-        total=10,
-        headless=True,
-    )
-
-
-@app.route(
-    "/download/<filename>",
-)
-def download_file(filename: str):
-    safe_name = secure_filename(
-        filename,
-    )
-
-    file_path = (
-        EXPORT_DIR
-        / safe_name
-    )
-
-    try:
-        resolved_export_dir = (
-            EXPORT_DIR.resolve()
+    def save_file_dialog(self):
+        file_path = filedialog.asksaveasfilename(
+            initialfile=self.last_filename,
+            defaultextension=".xlsx",
+            filetypes=[("Libro de Excel", "*.xlsx")]
         )
+        if file_path:
+            try:
+                dataframe = pd.DataFrame([asdict(p) for p in self.last_places])
+                dataframe.to_excel(file_path, index=False, engine="openpyxl")
+                messagebox.showinfo("Guardado", "El archivo Excel se ha guardado correctamente.")
+                self.download_button.pack_forget()
+                self.status_label.configure(text="")
+            except Exception as e:
+                messagebox.showerror("Error al guardar", f"No se pudo guardar el archivo Excel: {e}")
 
-        resolved_file_path = (
-            file_path.resolve()
-        )
 
-        if (
-            resolved_export_dir
-            not in resolved_file_path.parents
-        ):
-            raise ValueError(
-                "Ruta de archivo inválida.",
-            )
-
-    except Exception:
-        flash(
-            "El archivo solicitado no es válido.",
-            "error",
-        )
-
-        return redirect(
-            url_for("index"),
-        )
-
-    if (
-        not file_path.exists()
-        or not file_path.is_file()
-        or file_path.suffix.lower() != ".csv"
-    ):
-        flash(
-            "El archivo solicitado no existe.",
-            "error",
-        )
-
-        return redirect(
-            url_for("index"),
-        )
-
-    return send_file(
-        file_path,
-        as_attachment=True,
-        download_name=safe_name,
-        mimetype="text/csv; charset=utf-8",
-    )
+def secure_filename(filename: str) -> str:
+    filename = re.sub(r'[^a-zA-Z0-9\s_-]', '', filename)
+    return filename.replace(" ", "_")
 
 
 if __name__ == "__main__":
     setup_logging()
-
-    app.run(
-        host="0.0.0.0",
-        port=int(
-            os.environ.get(
-                "PORT",
-                "5000",
-            )
-        ),
-        debug=os.environ.get(
-            "FLASK_DEBUG",
-            "false",
-        ).lower()
-        in {
-            "1",
-            "true",
-            "yes",
-        },
-    )
+    app = ScraperApp()
+    app.mainloop()
